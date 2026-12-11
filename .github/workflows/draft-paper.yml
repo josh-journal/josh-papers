@@ -124,7 +124,7 @@ jobs:
           cp "$pdf" "out/$DRAFT_BRANCH.pdf"
 
       - name: Keep the PDF as a run artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.DRAFT_BRANCH }}${{ env.PUBLISH == 'false' && '-upstream-test' || '' }}
           path: out/
@@ -168,9 +168,10 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+        # REST endpoint: needs only "Issues: Read and write" on josh-reviews.
         run: |
-          gh issue comment "$ISSUE_ID" --repo "$REVIEWS_REPO" \
-            --body ":point_right::page_facing_up: [Download draft PDF]($PDF_DOWNLOAD_URL) · [View draft PDF on GitHub]($PDF_VIEW_URL) :page_facing_up::point_left:"
+          gh api -X POST "repos/$REVIEWS_REPO/issues/$ISSUE_ID/comments" --silent \
+            -f body=":point_right::page_facing_up: [Download draft PDF]($PDF_DOWNLOAD_URL) · [View draft PDF on GitHub]($PDF_VIEW_URL) :page_facing_up::point_left:"
 
       - name: Report a failure on the review issue
         if: failure() && env.BOT_TOKEN != '' && env.ISSUE_ID != ''
@@ -178,5 +179,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: |
-          gh issue comment "$ISSUE_ID" --repo "$REVIEWS_REPO" \
-            --body ":warning: [An error occurred while generating the draft PDF](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}). An editor will look into it."
+          gh api -X POST "repos/$REVIEWS_REPO/issues/$ISSUE_ID/comments" --silent \
+            -f body=":warning: [An error occurred while generating the draft PDF](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}). An editor will look into it."
