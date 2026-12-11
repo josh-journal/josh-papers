@@ -6,6 +6,7 @@ name: Draft paper
 # Repository configuration (Settings > Secrets and variables > Actions):
 #   variable INARA_IMAGE   JOSH Inara image, e.g. ghcr.io/josh-journal/inara:<tag>
 #   variable INARA_JOURNAL journal profile in that image (default: josh)
+#   variable REVIEWS_REPO  review repository (default: josh-journal/josh-reviews)
 #   secret   BOT_TOKEN     optional; token that can comment on issues in
 #                          josh-journal/josh-reviews. Without it, the link is
 #                          only shown in the run summary.
@@ -41,7 +42,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  REVIEWS_REPO: josh-journal/josh-reviews
+  # Staging copies of this repository set the REVIEWS_REPO variable.
+  REVIEWS_REPO: ${{ vars.REVIEWS_REPO || 'josh-journal/josh-reviews' }}
   UPSTREAM_IMAGE: openjournals/inara:1.4.0
 
 jobs:
