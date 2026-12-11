@@ -49,11 +49,13 @@ jobs:
     name: ${{ format('PDF draft for issue {0}', github.event.inputs.issue_id) }}
     runs-on: ubuntu-24.04
     env:
-      # Inputs are passed through the environment, never interpolated into scripts.
-      REPOSITORY_URL: ${{ github.event.inputs.repository_url }}
-      BRANCH: ${{ github.event.inputs.branch }}
-      PAPER_PATH: ${{ github.event.inputs.paper_path }}
-      ISSUE_ID: ${{ github.event.inputs.issue_id }}
+      # Inputs are passed through the environment, never interpolated into
+      # scripts. They are trimmed and validated in the first step, which
+      # exports the clean values used by later steps.
+      RAW_REPOSITORY_URL: ${{ github.event.inputs.repository_url }}
+      RAW_BRANCH: ${{ github.event.inputs.branch }}
+      RAW_PAPER_PATH: ${{ github.event.inputs.paper_path }}
+      RAW_ISSUE_ID: ${{ github.event.inputs.issue_id }}
       UPSTREAM_TEST: ${{ github.event.inputs.upstream_compatibility_test }}
       INARA_IMAGE: ${{ vars.INARA_IMAGE }}
       INARA_JOURNAL: ${{ vars.INARA_JOURNAL || 'josh' }}
@@ -62,11 +64,26 @@ jobs:
       - name: Validate inputs and choose the image
         run: |
           set -euo pipefail
+          trim() { local v="$1"; v="${v#"${v%%[![:space:]]*}"}"; printf '%s' "${v%"${v##*[![:space:]]}"}"; }
+          REPOSITORY_URL="$(trim "$RAW_REPOSITORY_URL")"
+          BRANCH="$(trim "$RAW_BRANCH")"
+          PAPER_PATH="$(trim "$RAW_PAPER_PATH")"
+          PAPER_PATH="${PAPER_PATH:-paper.md}"
+          ISSUE_ID="$(trim "$RAW_ISSUE_ID")"
+          ISSUE_ID="${ISSUE_ID#\#}"
+
           [[ "$ISSUE_ID" =~ ^[0-9]+$ ]] || { echo "::error::issue_id must be a number"; exit 1; }
           [[ "$REPOSITORY_URL" =~ ^https://(github\.com|gitlab\.com|codeberg\.org)/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(\.git)?/?$ ]] \
             || { echo "::error::repository_url must be a public GitHub, GitLab or Codeberg repository URL"; exit 1; }
           [[ -z "$BRANCH" || "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::invalid branch name"; exit 1; }
-          [[ "$PAPER_PATH" =~ ^[A-Za-z0-9._/-]+\.md$ && "$PAPER_PATH" != *..* ]] || { echo "::error::invalid paper_path"; exit 1; }
+          [[ "$PAPER_PATH" =~ ^[A-Za-z0-9._-][A-Za-z0-9._/-]*\.md$ && "$PAPER_PATH" != *..* ]] \
+            || { echo "::error::paper_path must be a relative path to a .md file, e.g. paper.md or docs/paper.md"; exit 1; }
+          {
+            echo "REPOSITORY_URL=$REPOSITORY_URL"
+            echo "BRANCH=$BRANCH"
+            echo "PAPER_PATH=$PAPER_PATH"
+            echo "ISSUE_ID=$ISSUE_ID"
+          } >> "$GITHUB_ENV"
 
           if [[ "$UPSTREAM_TEST" == "true" ]]; then
             echo "IMAGE=$UPSTREAM_IMAGE" >> "$GITHUB_ENV"
@@ -148,6 +165,7 @@ jobs:
 
       - name: Comment on the review issue
         if: success() && env.PUBLISH == 'true' && env.BOT_TOKEN != ''
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: |
@@ -155,7 +173,8 @@ jobs:
             --body ":point_right::page_facing_up: [Download draft PDF]($PDF_DOWNLOAD_URL) · [View draft PDF on GitHub]($PDF_VIEW_URL) :page_facing_up::point_left:"
 
       - name: Report a failure on the review issue
-        if: failure() && env.BOT_TOKEN != ''
+        if: failure() && env.BOT_TOKEN != '' && env.ISSUE_ID != ''
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: |
