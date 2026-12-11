@@ -1,0 +1,163 @@
+name: Draft paper
+
+# Compiles a draft PDF of a submission's paper.md with Inara.
+# Run it by hand from the Actions tab (pilot) or, later, from the editorial bot.
+#
+# Repository configuration (Settings > Secrets and variables > Actions):
+#   variable INARA_IMAGE   JOSH Inara image, e.g. ghcr.io/josh-journal/inara:<tag>
+#   variable INARA_JOURNAL journal profile in that image (default: josh)
+#   secret   BOT_TOKEN     optional; token that can comment on issues in
+#                          josh-journal/josh-reviews. Without it, the link is
+#                          only shown in the run summary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository_url:
+        description: "URL of the public repository containing the paper"
+        required: true
+      branch:
+        description: "Git branch with paper.md (empty for the default branch)"
+        required: false
+        default: ""
+      paper_path:
+        description: "Path of the paper Markdown file in that repository"
+        required: false
+        default: "paper.md"
+      issue_id:
+        description: "Issue number of the submission in josh-journal/josh-reviews"
+        required: true
+      upstream_compatibility_test:
+        description: "Compile with the upstream JOSS image as a private test artifact (never published)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: draft-paper-${{ github.event.inputs.issue_id }}
+  cancel-in-progress: false
+
+env:
+  REVIEWS_REPO: josh-journal/josh-reviews
+  UPSTREAM_IMAGE: openjournals/inara:1.4.0
+
+jobs:
+  draft:
+    name: ${{ format('PDF draft for issue {0}', github.event.inputs.issue_id) }}
+    runs-on: ubuntu-24.04
+    env:
+      # Inputs are passed through the environment, never interpolated into scripts.
+      REPOSITORY_URL: ${{ github.event.inputs.repository_url }}
+      BRANCH: ${{ github.event.inputs.branch }}
+      PAPER_PATH: ${{ github.event.inputs.paper_path }}
+      ISSUE_ID: ${{ github.event.inputs.issue_id }}
+      UPSTREAM_TEST: ${{ github.event.inputs.upstream_compatibility_test }}
+      INARA_IMAGE: ${{ vars.INARA_IMAGE }}
+      INARA_JOURNAL: ${{ vars.INARA_JOURNAL || 'josh' }}
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+    steps:
+      - name: Validate inputs and choose the image
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE_ID" =~ ^[0-9]+$ ]] || { echo "::error::issue_id must be a number"; exit 1; }
+          [[ "$REPOSITORY_URL" =~ ^https://(github\.com|gitlab\.com|codeberg\.org)/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(\.git)?/?$ ]] \
+            || { echo "::error::repository_url must be a public GitHub, GitLab or Codeberg repository URL"; exit 1; }
+          [[ -z "$BRANCH" || "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::invalid branch name"; exit 1; }
+          [[ "$PAPER_PATH" =~ ^[A-Za-z0-9._/-]+\.md$ && "$PAPER_PATH" != *..* ]] || { echo "::error::invalid paper_path"; exit 1; }
+
+          if [[ "$UPSTREAM_TEST" == "true" ]]; then
+            echo "IMAGE=$UPSTREAM_IMAGE" >> "$GITHUB_ENV"
+            echo "JOURNAL=joss" >> "$GITHUB_ENV"
+            echo "PUBLISH=false" >> "$GITHUB_ENV"
+            echo "::warning::Upstream compatibility test: output carries JOSS branding and must not be shared."
+          elif [[ -n "$INARA_IMAGE" ]]; then
+            echo "IMAGE=$INARA_IMAGE" >> "$GITHUB_ENV"
+            echo "JOURNAL=$INARA_JOURNAL" >> "$GITHUB_ENV"
+            echo "PUBLISH=true" >> "$GITHUB_ENV"
+          else
+            echo "::error::The JOSH Inara image is not configured. Set the INARA_IMAGE repository variable, or run an upstream compatibility test."
+            exit 1
+          fi
+          echo "DRAFT_BRANCH=josh-pilot-$ISSUE_ID" >> "$GITHUB_ENV"
+
+      - name: Fetch the submission
+        run: |
+          set -euo pipefail
+          args=(--depth 1)
+          [[ -n "$BRANCH" ]] && args+=(--branch "$BRANCH")
+          git clone "${args[@]}" -- "$REPOSITORY_URL" submission
+          test -f "submission/$PAPER_PATH" || { echo "::error::$PAPER_PATH not found in the repository"; exit 1; }
+          echo "PAPER_DIR=$(dirname "$PAPER_PATH")" >> "$GITHUB_ENV"
+          echo "SUBMISSION_COMMIT=$(git -C submission rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Compile the draft PDF
+        run: |
+          set -euo pipefail
+          docker run --rm --network none \
+            -e JOURNAL="$JOURNAL" \
+            -u "$(id -u):$(id -g)" \
+            -v "$PWD/submission:/data" \
+            "$IMAGE" -o pdf "/data/$PAPER_PATH"
+          pdf="submission/${PAPER_PATH%.md}.pdf"
+          test -f "$pdf" || { echo "::error::Inara did not produce a PDF"; exit 1; }
+          mkdir -p out
+          cp "$pdf" "out/$DRAFT_BRANCH.pdf"
+
+      - name: Keep the PDF as a run artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.DRAFT_BRANCH }}${{ env.PUBLISH == 'false' && '-upstream-test' || '' }}
+          path: out/
+          retention-days: 30
+
+      - name: Store the draft in a branch of this repository
+        if: env.PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          git init -q -b "$DRAFT_BRANCH" store
+          cp "out/$DRAFT_BRANCH.pdf" store/
+          cd store
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -q -m "Draft PDF for review issue #$ISSUE_ID" \
+            -m "Source: $REPOSITORY_URL@$SUBMISSION_COMMIT ($PAPER_PATH)"
+          git push -q --force \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" \
+            "HEAD:refs/heads/$DRAFT_BRANCH"
+          base="https://github.com/${{ github.repository }}"
+          echo "PDF_VIEW_URL=$base/blob/$DRAFT_BRANCH/$DRAFT_BRANCH.pdf" >> "$GITHUB_ENV"
+          echo "PDF_DOWNLOAD_URL=$base/raw/$DRAFT_BRANCH/$DRAFT_BRANCH.pdf" >> "$GITHUB_ENV"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Draft PDF for review issue #$ISSUE_ID"
+            echo "- Source: \`$REPOSITORY_URL\` at \`${SUBMISSION_COMMIT:-unknown}\` (\`$PAPER_PATH\`)"
+            echo "- Image: \`${IMAGE:-not set}\`, journal \`${JOURNAL:-not set}\`"
+            if [[ -n "${PDF_VIEW_URL:-}" ]]; then
+              echo "- [View PDF]($PDF_VIEW_URL) · [Download PDF]($PDF_DOWNLOAD_URL)"
+            else
+              echo "- PDF available only as a run artifact."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on the review issue
+        if: success() && env.PUBLISH == 'true' && env.BOT_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          gh issue comment "$ISSUE_ID" --repo "$REVIEWS_REPO" \
+            --body ":point_right::page_facing_up: [Download draft PDF]($PDF_DOWNLOAD_URL) · [View draft PDF on GitHub]($PDF_VIEW_URL) :page_facing_up::point_left:"
+
+      - name: Report a failure on the review issue
+        if: failure() && env.BOT_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          gh issue comment "$ISSUE_ID" --repo "$REVIEWS_REPO" \
+            --body ":warning: [An error occurred while generating the draft PDF](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}). An editor will look into it."
